@@ -1,5 +1,6 @@
 #include <chrono>
 #include "Client.hpp"
+#include "PayloadDecode.hpp"
 #include "SteamInterface.hpp"
 #include <steam/isteamnetworkingutils.h>
 #include <cassert>
@@ -203,7 +204,7 @@ namespace TiltedPhoques
         OnUpdate();
     }
 
-    void Client::Send(Packet* apPacket, const EPacketFlags acPacketFlags) const noexcept
+    bool Client::Send(Packet* apPacket, const EPacketFlags acPacketFlags) const noexcept
     {
         m_currentFrame.UncompressedSentBytes += apPacket->m_size;
 
@@ -222,8 +223,8 @@ namespace TiltedPhoques
 
         m_currentFrame.SentBytes += apPacket->m_size;
 
-        m_pInterface->SendMessageToConnection(m_connection, apPacket->m_pData, apPacket->m_size,
-            ToSteamSendFlags(acPacketFlags), nullptr);
+        return m_pInterface->SendMessageToConnection(m_connection, apPacket->m_pData, apPacket->m_size,
+            ToSteamSendFlags(acPacketFlags), nullptr) == k_EResultOK;
     }
 
     bool Client::IsConnected() const noexcept
@@ -311,8 +312,7 @@ namespace TiltedPhoques
 
     void Client::HandleMessage(const void* apData, uint32_t aSize) noexcept
     {
-        // We handle the cases where packets target the current stack or the user stack
-        if (aSize == 0)
+        if (aSize <= 1)
             return;
 
         auto pData = static_cast<const uint8_t*>(apData);
@@ -325,7 +325,8 @@ namespace TiltedPhoques
         switch (cOpcode)
         {
         case kPayload:
-            OnConsume(pData, aSize);
+            if (aSize <= kMaxServerPayloadSize)
+                OnConsume(pData, aSize);
             break;
         case kServerTime:
             HandleServerTime(pData, aSize);
@@ -334,7 +335,6 @@ namespace TiltedPhoques
             HandleCompressedPayload(pData, aSize);
             break;
         default:
-            assert(false);
             break;
         }
     }
@@ -361,14 +361,12 @@ namespace TiltedPhoques
     void Client::HandleCompressedPayload(const void* apData, uint32_t aSize) noexcept
     {
         std::string data;
-        snappy::Uncompress((const char*)apData, aSize, &data);
+        if (!DecodeCompressedPayload(static_cast<const char*>(apData), aSize, kMaxServerPayloadSize, data))
+            return;
 
         m_currentFrame.UncompressedRecvBytes -= aSize;
-        m_currentFrame.UncompressedRecvBytes += data.size() & 0xFFFFFFFF;
-
-        if (!data.empty()) [[likely]]
-        {
-            OnConsume(data.data(), data.size() & 0xFFFFFFFF);
-        }
+        const uint32_t cDecodedSize = static_cast<uint32_t>(data.size());
+        m_currentFrame.UncompressedRecvBytes += cDecodedSize;
+        OnConsume(data.data(), cDecodedSize);
     }
 }

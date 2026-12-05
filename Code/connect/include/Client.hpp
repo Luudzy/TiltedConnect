@@ -49,7 +49,8 @@ namespace TiltedPhoques
         virtual void OnDisconnected(EDisconnectReason aReason) = 0;
         virtual void OnUpdate() = 0;
 
-        void Send(Packet* apPacket, EPacketFlags acPacketFlags = kReliable) const noexcept;
+        // True means the transport accepted the packet for sending.
+        bool Send(Packet* apPacket, EPacketFlags acPacketFlags = kReliable) const noexcept;
 
         [[nodiscard]] bool IsConnected() const noexcept;
         [[nodiscard]] SteamNetConnectionRealTimeStatus_t GetConnectionStatus() const noexcept;

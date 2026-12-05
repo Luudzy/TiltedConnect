@@ -38,7 +38,8 @@ namespace TiltedPhoques
                                      EDisconnectReason aReason) = 0;
 
         void SendToAll(Packet* apPacket, EPacketFlags aPacketFlags = kReliable) noexcept;
-        void Send(ConnectionId_t aConnectionId, Packet* apPacket, EPacketFlags aPacketFlags = kReliable) const noexcept;
+        // True means the transport accepted the packet for sending.
+        bool Send(ConnectionId_t aConnectionId, Packet* apPacket, EPacketFlags aPacketFlags = kReliable) const noexcept;
         void Kick(ConnectionId_t aConnectionId) noexcept;
 
         [[nodiscard]] uint16_t GetPort() const noexcept;

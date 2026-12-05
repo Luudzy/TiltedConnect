@@ -3,6 +3,7 @@
 #include "Server.hpp"
 #include "Client.hpp"
 #include "Packet.hpp"
+#include "../../connect/src/PayloadDecode.hpp"
 #include <iostream>
 
 using namespace TiltedPhoques;
@@ -77,4 +78,34 @@ TEST_CASE("Connect tests", "[connect]")
         client.Update();
 #endif
 
+}
+
+// Admission failures must reach the caller without waiting for a network response.
+TEST_CASE("Disconnected transports reject ordinary sends", "[transport.admission]")
+{
+    const TestClient client;
+    const TestServer server;
+    Packet packet(1);
+    *packet.GetData() = 'x';
+
+    CHECK_FALSE(client.Send(&packet));
+    CHECK_FALSE(server.Send(k_HSteamNetConnection_Invalid, &packet));
+}
+
+TEST_CASE("Compressed payloads respect the decoder limit", "[transport.payload]")
+{
+    const std::string input(128, 'a');
+    std::string compressed;
+    snappy::Compress(input.data(), input.size(), &compressed);
+
+    std::string decoded;
+    REQUIRE(DecodeCompressedPayload(compressed.data(), compressed.size(), input.size(), decoded));
+    CHECK(decoded == input);
+
+    decoded.clear();
+    CHECK_FALSE(DecodeCompressedPayload(compressed.data(), compressed.size(), input.size() - 1, decoded));
+    CHECK(decoded.empty());
+
+    REQUIRE(compressed.size() > 1);
+    CHECK_FALSE(DecodeCompressedPayload(compressed.data(), compressed.size() - 1, input.size(), decoded));
 }

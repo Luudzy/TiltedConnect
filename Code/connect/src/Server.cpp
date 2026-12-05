@@ -1,5 +1,6 @@
 #include "Server.hpp"
 #include "SteamInterface.hpp"
+#include "PayloadDecode.hpp"
 #include <thread>
 #include <algorithm>
 #include <TiltedCore/Buffer.hpp>
@@ -135,7 +136,7 @@ namespace TiltedPhoques
         }
     }
 
-    void Server::Send(const ConnectionId_t aConnectionId, Packet* apPacket, EPacketFlags aPacketFlags) const noexcept
+    bool Server::Send(const ConnectionId_t aConnectionId, Packet* apPacket, EPacketFlags aPacketFlags) const noexcept
     {
         if (apPacket->m_pData[0] == kPayload)
         {
@@ -150,8 +151,8 @@ namespace TiltedPhoques
             }
         }
 
-        m_pInterface->SendMessageToConnection(aConnectionId, apPacket->m_pData, apPacket->m_size,
-            ToSteamSendFlags(aPacketFlags), nullptr);
+        return m_pInterface->SendMessageToConnection(aConnectionId, apPacket->m_pData, apPacket->m_size,
+            ToSteamSendFlags(aPacketFlags), nullptr) == k_EResultOK;
     }
 
     void Server::Kick(const ConnectionId_t aConnectionId) noexcept
@@ -223,21 +224,20 @@ namespace TiltedPhoques
 
     void Server::HandleMessage(const void* apData, const uint32_t aSize, const ConnectionId_t aConnectionId) noexcept
     {
-        // We handle the cases where packets target the current stack or the user stack
-        if (aSize == 0)
+        if (aSize <= 1)
             return;
 
         const auto pData = static_cast<const uint8_t*>(apData);
         switch (pData[0])
         {
         case kPayload:
-            OnConsume(pData + 1, aSize - 1, aConnectionId);
+            if (aSize - 1 <= kMaxClientPayloadSize)
+                OnConsume(pData + 1, aSize - 1, aConnectionId);
             break;
         case kCompressedPayload:
             HandleCompressedPayload(pData + 1, aSize - 1, aConnectionId);
             break;
         default:
-            assert(false);
             break;
         }
     }
@@ -245,12 +245,8 @@ namespace TiltedPhoques
     void Server::HandleCompressedPayload(const void* apData, uint32_t aSize, ConnectionId_t aConnectionId) noexcept
     {
         std::string data;
-        snappy::Uncompress((const char*)apData, aSize, &data);
-
-        if (!data.empty())
-        {
-            OnConsume(data.data(), data.size() & 0xFFFFFFFF, aConnectionId);
-        }
+        if (DecodeCompressedPayload(static_cast<const char*>(apData), aSize, kMaxClientPayloadSize, data))
+            OnConsume(data.data(), static_cast<uint32_t>(data.size()), aConnectionId);
     }
 
     void Server::SynchronizeClientClocks(const ConnectionId_t aSpecificConnection) noexcept
