@@ -157,9 +157,10 @@ namespace TiltedPhoques
 
     void Server::Kick(const ConnectionId_t aConnectionId) noexcept
     {
-        m_pInterface->CloseConnection(aConnectionId, 0, "Kick", true);
-        Remove(aConnectionId);
+        if (!Remove(aConnectionId))
+            return;
 
+        m_pInterface->CloseConnection(aConnectionId, 0, "Kick", true);
         OnDisconnection(aConnectionId, EDisconnectReason::Kicked);
     }
 
@@ -212,14 +213,15 @@ namespace TiltedPhoques
         return it != std::end(m_connections);
     }
 
-    void Server::Remove(const ConnectionId_t aId) noexcept
+    bool Server::Remove(const ConnectionId_t aId) noexcept
     {
         const auto it = std::find(std::begin(m_connections), std::end(m_connections), aId);
-        if (it != std::end(m_connections) && !m_connections.empty())
-        {
-            std::iter_swap(it, std::end(m_connections) - 1);
-            m_connections.pop_back();
-        }
+        if (it == std::end(m_connections))
+            return false;
+
+        std::iter_swap(it, std::end(m_connections) - 1);
+        m_connections.pop_back();
+        return true;
     }
 
     void Server::HandleMessage(const void* apData, const uint32_t aSize, const ConnectionId_t aConnectionId) noexcept
@@ -296,10 +298,8 @@ namespace TiltedPhoques
         case k_ESteamNetworkingConnectionState_ProblemDetectedLocally:
         case k_ESteamNetworkingConnectionState_ClosedByPeer:
         {
-            if (apInfo->m_eOldState == k_ESteamNetworkingConnectionState_Connected)
+            if (Remove(apInfo->m_hConn))
             {
-                Remove(apInfo->m_hConn);
-
                 const auto reason = apInfo->m_info.m_eState == k_ESteamNetworkingConnectionState_ClosedByPeer
                         ? EDisconnectReason::Quit
                         : EDisconnectReason::BadConnection;

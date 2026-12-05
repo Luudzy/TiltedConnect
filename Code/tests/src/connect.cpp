@@ -4,12 +4,16 @@
 #include "Client.hpp"
 #include "Packet.hpp"
 #include "../../connect/src/PayloadDecode.hpp"
+#include <chrono>
 #include <iostream>
 
 using namespace TiltedPhoques;
 
 struct TestServer final : Server
 {
+    ConnectionId_t Connection = k_HSteamNetConnection_Invalid;
+    uint32_t Disconnections = 0;
+
     void OnUpdate() override
     {
         const std::string data("Hello from server! 111111111111111111111110000000000000000000000000000");
@@ -28,10 +32,12 @@ struct TestServer final : Server
 
     void OnConnection(ConnectionId_t aId) override
     {
+        Connection = aId;
     }
 
     void OnDisconnection(ConnectionId_t aId, EDisconnectReason aReason) override
     {
+        ++Disconnections;
     }
 };
 
@@ -90,6 +96,33 @@ TEST_CASE("Disconnected transports reject ordinary sends", "[transport.admission
 
     CHECK_FALSE(client.Send(&packet));
     CHECK_FALSE(server.Send(k_HSteamNetConnection_Invalid, &packet));
+}
+
+TEST_CASE("Kicking a tracked connection notifies exactly once", "[transport.lifecycle]")
+{
+    TestServer server;
+    TestClient client;
+    // GameNetworkingSockets requires an explicit port. Try a bounded test range
+    // so another local fixture using the first port does not make this fail.
+    for (uint16_t port = 26500; port < 26516 && !server.IsListening(); ++port)
+        server.Host(port, 20, false);
+    REQUIRE(server.IsListening());
+    REQUIRE(client.ConnectByIp("127.0.0.1:" + std::to_string(server.GetPort())));
+
+    const auto cDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    // Both test endpoints share a callback queue in this process.
+    while (server.Connection == k_HSteamNetConnection_Invalid && std::chrono::steady_clock::now() < cDeadline)
+        server.Update();
+
+    REQUIRE(server.Connection != k_HSteamNetConnection_Invalid);
+    REQUIRE(server.IsAlive(server.Connection));
+    server.Kick(server.Connection);
+    server.Kick(server.Connection);
+    CHECK_FALSE(server.IsAlive(server.Connection));
+    CHECK(server.Disconnections == 1);
+
+    client.Close();
+    server.Close();
 }
 
 TEST_CASE("Compressed payloads respect the decoder limit", "[transport.payload]")

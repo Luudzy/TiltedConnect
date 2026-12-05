@@ -182,7 +182,7 @@ namespace TiltedPhoques
         uv_run(static_cast<uv_loop_t*>(m_pLoop), UV_RUN_NOWAIT);
         s_pClient = nullptr;
 
-        while (true)
+        while (m_connection != k_HSteamNetConnection_Invalid)
         {
             ISteamNetworkingMessage* pIncomingMsg = nullptr;
             const auto cMessageCount = m_pInterface->ReceiveMessagesOnConnection(m_connection, &pIncomingMsg, 1);
@@ -273,6 +273,10 @@ namespace TiltedPhoques
 
     void Client::OnSteamNetConnectionStatusChanged(SteamNetConnectionStatusChangedCallback_t* apInfo)
     {
+        // A queued terminal callback can outlive Close() or a later Connect().
+        if (apInfo->m_hConn != m_connection)
+            return;
+
         switch (apInfo->m_info.m_eState)
         {
         case k_ESteamNetworkingConnectionState_None:

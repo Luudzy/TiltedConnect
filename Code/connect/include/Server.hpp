@@ -52,7 +52,7 @@ namespace TiltedPhoques
 
     private:
 
-        void Remove(ConnectionId_t aId) noexcept;
+        bool Remove(ConnectionId_t aId) noexcept;
 
         void HandleMessage(const void* apData, uint32_t aSize, ConnectionId_t aConnectionId) noexcept;
         void HandleCompressedPayload(const void* apData, uint32_t aSize, ConnectionId_t aConnectionId) noexcept;
