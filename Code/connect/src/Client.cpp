@@ -1,11 +1,12 @@
 #include <chrono>
+#include <cstdlib>
+#include <utility>
 #include "Client.hpp"
 #include "PayloadDecode.hpp"
 #include "SteamInterface.hpp"
 #include <steam/isteamnetworkingutils.h>
 #include <cassert>
 #include <TiltedCore/Buffer.hpp>
-#include <TiltedCore/Allocator.hpp>
 #include <uv.h>
 #include "Packet.hpp"
 #include <google/protobuf/stubs/port.h>
@@ -15,6 +16,40 @@ namespace TiltedPhoques
 {
     static thread_local Client* s_pClient = nullptr;
 
+    namespace
+    {
+        void CloseResolverLoop(uv_loop_t* apLoop) noexcept
+        {
+            const int cResult = uv_loop_close(apLoop);
+            assert(cResult == 0);
+            if (cResult == 0)
+                std::free(apLoop);
+        }
+
+        void DrainResolverLoop(void* apData) noexcept
+        {
+            auto* pLoop = static_cast<uv_loop_t*>(apData);
+            uv_run(pLoop, UV_RUN_DEFAULT);
+            CloseResolverLoop(pLoop);
+        }
+
+        bool DrainResolverLoopOnWorker(uv_loop_t* apLoop) noexcept
+        {
+            // A resolver still inside getaddrinfo can run past client destruction. The worker
+            // owns only the orphaned libuv loop and releases it after the final completion.
+            uv_thread_t worker{};
+            if (uv_thread_create(&worker, DrainResolverLoop, apLoop) != 0)
+                return false;
+
+#ifdef _WIN32
+            CloseHandle(worker);
+#else
+            pthread_detach(worker);
+#endif
+            return true;
+        }
+    }
+
     Client::Client() noexcept
     {
         SteamInterface::Acquire();
@@ -22,32 +57,66 @@ namespace TiltedPhoques
         m_connection = k_HSteamNetConnection_Invalid;
         m_pInterface = SteamNetworkingSockets();
 
-        m_pLoop = Allocator::GetDefault()->Allocate(sizeof(uv_loop_t));
-        auto* pLoop = static_cast<uv_loop_t*>(m_pLoop);
-        uv_loop_init(pLoop);
-        pLoop->data = this;
+        auto* pLoop = static_cast<uv_loop_t*>(std::malloc(sizeof(uv_loop_t)));
+        if (pLoop && uv_loop_init(pLoop) == 0)
+        {
+            pLoop->data = this;
+            m_pLoop = pLoop;
+        }
+        else if (pLoop)
+        {
+            std::free(pLoop);
+        }
     }
 
     Client::~Client()
     {
-        uv_loop_close(static_cast<uv_loop_t*>(m_pLoop));
-        Allocator::Get()->Free(m_pLoop);
+        if (m_connection != k_HSteamNetConnection_Invalid)
+            m_pInterface->CloseConnection(m_connection, 0, nullptr, false);
+
+        if (auto* pLoop = static_cast<uv_loop_t*>(m_pLoop))
+        {
+            // The private loop must survive pending requests, and its completion must
+            // never reach a destroyed client. Try to reclaim an already completed result inline.
+            pLoop->data = nullptr;
+            if (m_pHandle)
+            {
+                uv_cancel(static_cast<uv_req_t*>(m_pHandle));
+                uv_run(pLoop, UV_RUN_NOWAIT);
+            }
+
+            if (!uv_loop_alive(pLoop))
+                CloseResolverLoop(pLoop);
+            else if (!DrainResolverLoopOnWorker(pLoop))
+                DrainResolverLoop(pLoop);
+        }
+
         SteamInterface::Release();
     }
 
     Client::Client(Client&& aRhs) noexcept
-        : m_connection(k_HSteamNetConnection_Invalid)
-        , m_pInterface(nullptr)
+        : Client()
     {
-        SteamInterface::Acquire();
-
-        this->operator=(std::move(aRhs));
+        *this = std::move(aRhs);
     }
 
     Client& Client::operator=(Client&& aRhs) noexcept
     {
         std::swap(m_connection, aRhs.m_connection);
         std::swap(m_pInterface, aRhs.m_pInterface);
+        std::swap(m_clock, aRhs.m_clock);
+        std::swap(m_lastStatisticsPoint, aRhs.m_lastStatisticsPoint);
+        std::swap(m_currentMessageReceiveTime, aRhs.m_currentMessageReceiveTime);
+        std::swap(m_currentFrame, aRhs.m_currentFrame);
+        std::swap(m_previousFrame, aRhs.m_previousFrame);
+        std::swap(m_pLoop, aRhs.m_pLoop);
+        std::swap(m_pHandle, aRhs.m_pHandle);
+        std::swap(m_resolveCancelled, aRhs.m_resolveCancelled);
+
+        if (m_pLoop)
+            static_cast<uv_loop_t*>(m_pLoop)->data = this;
+        if (aRhs.m_pLoop)
+            static_cast<uv_loop_t*>(aRhs.m_pLoop)->data = &aRhs;
 
         return *this;
     }
@@ -65,15 +134,20 @@ namespace TiltedPhoques
 
     bool Client::Connect(const std::string& acEndpoint) noexcept
     {
+        if (!m_pLoop || m_pHandle || m_connection != k_HSteamNetConnection_Invalid)
+            return false;
+
         static auto GetAddrInfoCallback = [](uv_getaddrinfo_t* apHandle, int aStatus, struct addrinfo* apResult)
         {
             SteamNetworkingIPAddr remoteAddress{};
             bool valid = false;
 
             auto* pClient = static_cast<Client*>(apHandle->loop->data);
-            pClient->m_pHandle = nullptr;
-            
-            if (aStatus == 0)
+            const bool cCancelled = pClient && std::exchange(pClient->m_resolveCancelled, false);
+            if (pClient)
+                pClient->m_pHandle = nullptr;
+
+            if (pClient && !cCancelled && aStatus == 0 && apResult)
             {
                 switch (apResult->ai_family)
                 {
@@ -92,10 +166,14 @@ namespace TiltedPhoques
                 }
             }
 
-            uv_freeaddrinfo(apResult);
-            Allocator::GetDefault()->Free(apHandle);
+            if (apResult)
+                uv_freeaddrinfo(apResult);
+            std::free(apHandle);
 
-            if(aStatus == UV_ECANCELED)
+            if (!pClient)
+                return;
+
+            if (cCancelled || aStatus == UV_ECANCELED)
             {
                 pClient->OnDisconnected(kAborted);
                 return;
@@ -115,7 +193,9 @@ namespace TiltedPhoques
         };
 
         const auto pos = acEndpoint.find_last_of(':');
-        auto* pHandle = static_cast<uv_getaddrinfo_t*>(Allocator::GetDefault()->Allocate(sizeof(uv_getaddrinfo_t)));
+        auto* pHandle = static_cast<uv_getaddrinfo_t*>(std::malloc(sizeof(uv_getaddrinfo_t)));
+        if (!pHandle)
+            return false;
 
         std::string endpoint = acEndpoint;
         std::string serviceName = "25681";
@@ -125,14 +205,23 @@ namespace TiltedPhoques
             endpoint = endpoint.substr(0, pos);
         }
 
-        m_pHandle = pHandle;
-        uv_getaddrinfo(static_cast<uv_loop_t*>(m_pLoop), pHandle, GetAddrInfoCallback, endpoint.c_str(), serviceName.c_str(), nullptr);
+        const int cScheduleResult = uv_getaddrinfo(static_cast<uv_loop_t*>(m_pLoop), pHandle, GetAddrInfoCallback,
+                                                  endpoint.c_str(), serviceName.c_str(), nullptr);
+        if (cScheduleResult != 0)
+        {
+            std::free(pHandle);
+            return false;
+        }
 
+        m_pHandle = pHandle;
         return true;
     }
 
     bool Client::Connect(const SteamNetworkingIPAddr& acEndpoint) noexcept
     {
+        if (m_pHandle || m_connection != k_HSteamNetConnection_Invalid)
+            return false;
+
         SteamNetworkingConfigValue_t opt = {};
         opt.SetPtr(k_ESteamNetworkingConfig_Callback_ConnectionStatusChanged, reinterpret_cast<void*>(&SteamNetConnectionStatusChangedCallback));
         m_connection = m_pInterface->ConnectByIPAddress(acEndpoint, 1, &opt);
@@ -150,6 +239,16 @@ namespace TiltedPhoques
 
     void Client::Close() noexcept
     {
+        if (m_pHandle)
+        {
+            if (!m_resolveCancelled)
+            {
+                m_resolveCancelled = true;
+                uv_cancel(static_cast<uv_req_t*>(m_pHandle));
+            }
+            return;
+        }
+
         if (m_connection != k_HSteamNetConnection_Invalid)
         {
             m_pInterface->CloseConnection(m_connection, 0, nullptr, true);
@@ -158,11 +257,6 @@ namespace TiltedPhoques
             m_clock.Reset();
 
             OnDisconnected(kAborted);
-        }
-
-        if(m_pHandle != nullptr)
-        {
-            uv_cancel(static_cast<uv_req_t*>(m_pHandle));
         }
     }
 
@@ -179,7 +273,8 @@ namespace TiltedPhoques
 
         s_pClient = this;
         m_pInterface->RunCallbacks();
-        uv_run(static_cast<uv_loop_t*>(m_pLoop), UV_RUN_NOWAIT);
+        if (m_pLoop)
+            uv_run(static_cast<uv_loop_t*>(m_pLoop), UV_RUN_NOWAIT);
         s_pClient = nullptr;
 
         while (m_connection != k_HSteamNetConnection_Invalid)

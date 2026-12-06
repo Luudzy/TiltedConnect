@@ -37,6 +37,9 @@ namespace TiltedPhoques
         Client(Client&&) noexcept;
         Client& operator=(Client&&) noexcept;
 
+        // Call from one owner thread. A second attempt is refused while resolving or holding a connection.
+        // A cancelled resolution reports kAborted when libuv completes it. Finish the current
+        // Update before moving or destroying the client.
         bool Connect(const SteamNetworkingIPAddr& acEndpoint) noexcept;
         bool Connect(const std::string& acEndpoint) noexcept;
         bool ConnectByIp(const std::string& acEndpoint) noexcept;
@@ -79,5 +82,6 @@ namespace TiltedPhoques
         Statistics m_previousFrame{};
         void* m_pLoop{};
         void* m_pHandle{};
+        bool m_resolveCancelled{};
     };
 }

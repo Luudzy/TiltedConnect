@@ -6,6 +6,7 @@
 #include "../../connect/src/PayloadDecode.hpp"
 #include <chrono>
 #include <iostream>
+#include <thread>
 
 using namespace TiltedPhoques;
 
@@ -66,8 +67,12 @@ struct TestClient final : Client
 
     void OnDisconnected(EDisconnectReason aReason) override
     {
+        if (aReason == kAborted)
+            ++AbortedConnections;
         std::cout << "Disconnected " << aReason << std::endl;
     }
+
+    uint32_t AbortedConnections = 0;
 };
 
 TEST_CASE("Connect tests", "[connect]")
@@ -121,6 +126,53 @@ TEST_CASE("Kicking a tracked connection notifies exactly once", "[transport.life
     CHECK_FALSE(server.IsAlive(server.Connection));
     CHECK(server.Disconnections == 1);
 
+    client.Close();
+    server.Close();
+}
+
+
+TEST_CASE("Cancelled resolved connections leave the client reusable", "[transport.lifecycle]")
+{
+    TestServer server;
+    TestClient client;
+    for (uint16_t port = 26516; port < 26532 && !server.IsListening(); ++port)
+        server.Host(port, 20, false);
+    REQUIRE(server.IsListening());
+
+    const std::string cEndpoint = "127.0.0.1:" + std::to_string(server.GetPort());
+    REQUIRE(client.Connect(cEndpoint));
+    CHECK_FALSE(client.Connect(cEndpoint));
+    CHECK_FALSE(client.ConnectByIp(cEndpoint));
+    client.Close();
+    client.Close();
+
+    const auto cCancelDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (client.AbortedConnections == 0 && std::chrono::steady_clock::now() < cCancelDeadline)
+    {
+        client.Update();
+        std::this_thread::yield();
+    }
+
+    REQUIRE(client.AbortedConnections == 1);
+    REQUIRE(client.Connect(cEndpoint));
+    const auto cConnectDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    // Pump the resolver before giving the server sole control of the shared GNS callback queue.
+    while (client.GetConnectionStatus().m_eState == k_ESteamNetworkingConnectionState_None &&
+           std::chrono::steady_clock::now() < cConnectDeadline)
+    {
+        client.Update();
+        std::this_thread::yield();
+    }
+    while (server.Connection == k_HSteamNetConnection_Invalid && std::chrono::steady_clock::now() < cConnectDeadline)
+    {
+        server.Update();
+        std::this_thread::yield();
+    }
+
+    REQUIRE(server.Connection != k_HSteamNetConnection_Invalid);
+    CHECK_FALSE(client.Connect(cEndpoint));
+    CHECK_FALSE(client.ConnectByIp(cEndpoint));
+    CHECK(server.IsAlive(server.Connection));
     client.Close();
     server.Close();
 }

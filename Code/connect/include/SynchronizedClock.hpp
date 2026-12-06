@@ -18,7 +18,7 @@ namespace TiltedPhoques
 
         uint64_t m_lastServerTick;
         uint64_t m_simulatedTick;
-        std::chrono::nanoseconds m_previousSimulatedTick;
+        std::chrono::nanoseconds m_previousSimulatedTick{};
         std::chrono::nanoseconds m_tickDelta;
         std::chrono::time_point<std::chrono::high_resolution_clock> m_lastSynchronizationTime{};
     };
